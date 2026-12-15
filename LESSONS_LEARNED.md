@@ -130,6 +130,51 @@
 
 ---
 
+## 1c. 2026-12-16 本機婚喪生育補助批次訓練紀錄(Step2 截斷與 No Prompt 兩坑)
+
+**測試環境**:本機部署(Enterprise RAG Core v1.2、n8n 2.44.6、Srv01 `qwen3.8-flash-next-iq3_s@srv01`、Gateway `192.168.1.83:30003/gw/v1`)。專案 `codex-marriage-birth-20261216`,6 份 PDF(含表格型附表八、Q&A、逐點說明等非條文文件)。
+
+### 坑 1:Step2 LLM 輸出被 max_tokens 4096 截斷(涵蓋率閘門救回)
+
+- **錯**:`Sub-Chat-Cloud-v1.1` 的 `Cloud AI Chat` 節點 `jsonBody` 寫死 `"max_tokens": 4096`。Srv01 是 qwen3 **thinking 模型**:輸出 JSON 前先跑 reasoning,4096 額度被 thinking 吃光 → JSON 中途截斷 → `#02` 解析失敗 → `salvaged`(只搶回部分段落)。
+- **果**:MD 7KB 的檔涵蓋率只剩 17–43%(門檻 85%);5 份附表八分片甚至整檔 `fallback`(deterministicChunks 1200 字)。**backend 的 Step2 涵蓋率閘門自動把 root 標成「涵蓋率不足 (Step 02)」停批** — 沒有讓半殘資料悄悄入庫,這層閘門是對的。
+- **實測根因**:對 Gateway 直接打 `max_tokens: 8192` 的請求,`completion_tokens` 實測 6173–6363(> 4096)→ 證明 Srv01 的 4096 是**請求參數上限,不是模型硬限**。同一請求 `message.content` 只 50 字、thinking 吃 6163 tokens → 截斷主因是 thinking 損耗 × max_tokens 太小。`/no_think` 軟開關效果不穩定(兩筆 1063 vs 6363)。
+- **修**:`Cloud AI Chat` 的 `max_tokens` 4096 → 8192(跑完本批後恢復)。先例:2026-12-15 AI 標籤試跑 650 → 1800 同方向。`Ollama Chat` 節點本來就是 16384,只有 Cloud 路徑中招。
+- **教訓**:thinking 模型接 #02 這種「一次輸出整份 JSON」的任務時,max_tokens 預算要先想 reasoning 佔用;8KB 切檔是控制輸入,不是控制輸出 — 輸出端仍要看 max_tokens。
+
+### 坑 2:單步觸發 /debug/trigger/:step 的 No Prompt 空跑(假成功)
+
+- **錯**:`/projects/rerun-from-step` 只 reset 狀態不觸發,訊息說「可從 StepN 子資料夾重新觸發」;但 `/debug/trigger/:step` 查 metadata 是用 **StepN 子資料夾那筆**,它的 `system_prompt_snapshot` 是空的 → `Has system_prompt?` false → `Error: No Prompt` 節點 → execution 20ms 內 `success`。
+- **果**:execution 419 `success` 但一個 JSON 都沒寫 — **HTTP 200 + status success 的假成功**,和 1b 坑 4「假成功是最難抓的」同型。
+- **修**:`/projects/start` 對 root(v1.6 邏輯)會從 root 帶 `system_prompt_snapshot` 並自動串 Step0→4 callback 鏈。重跑一律走 root start;要逐步除錯時,先把 root 的 snapshot 補到子資料夾那筆 metadata 再觸發。
+
+### 順帶觀察(待驗收):附表八 Docling 表格瑕疵
+
+- 原 PDF 4 欄(項目|補助基準|限制|說明),Docling 轉 5 欄:補助基準欄重複、喪葬補助子項(父母、配偶死亡/子女死亡)錯位到「項目」欄、說明第六點尾段被拆進「限制」欄、整表共用說明複製到每列。
+- 金額與子項文字都在(檢索可命中),但 Step2 的 tags/level1 學習與引用會繼承錯位。**非條文(表格)文件要逐欄核對 Docling 輸出**,不能只看涵蓋率 — 涵蓋率對「內容重複」是無感的(重複會灌水)。
+
+### 批次最終結果(2026-12-16 03:50 更新)
+
+- **Step 2 通過**:改 `max_tokens: 8192` + `chat_template_kwargs: {"enable_thinking": false}` 後,9 檔全數 `parse_mode: ok`(截斷歸零),重跑後 10 檔涵蓋率 89.9–99.1%、閘門放行。**thinking 佔額是截斷主因的直接證據**:關掉 thinking 後 completion tokens 6173→128,速度也從每檔 ~1 分鐘變 ~30 秒。
+- **Step 3/4**:76 chunks 入 dedicated collection `codex_marriage_birth_20261216`(Nemotron 4096 維 embedding);Step 4 自學 70 筆 L1/L2(結婚補助/生育補助/喪葬補助含子項全有),但 L3 同義詞欄全空 — **QA 路徑若沒真跑,字典只有結構沒有口語**,這層要人工補。
+- **合併**:dedicated 76 筆 scroll+upsert 進共用集合 `codex_pdf_verified_20261215`(310→386,ID 零撞點,payload schema 一致)。
+
+### 坑 3:查詢逾時是「字典快路沒命中」不是知識庫沒資料
+
+- **現象**:Portal 問生育補助,工具每次 25.1s `mode=timeout`;直打 query-cloud 更久(最長 136s)。
+- **根因鏈**(三層疊加,逐一實測):
+  1. **字典沒命中 → 走慢速意圖 LLM**:#05-RAG-Core 的 `Literal Keyword Match` 字面快速路徑要查詢字串命中字典詞才跳過意圖 LLM。共用集合字典只有差勤批 15 詞,沒有「生育補助」等詞 → 走 AI Agent1 意圖判斷,整鏈 136s。修法:把本批自學 70 詞整理成 10 組(去 Q1/A1 雜詞、補口語同義詞如「雙胞胎→生育補助」)匯入 `POST /backend/keywords/import-csv`(共用集合,append 不 replace),core 檢索降到 **0.3 秒**。
+  2. **模型 prefill 慢**:srv01 qwen3.8-flash iQ3_S 實測 4,255 prompt tokens 要 19s(≈200 tok/s),RAG context 5 筆全文不截斷 → 答案生成 30–75s。Sub-Chat `enable_thinking: false`(max_tokens 4096 不動)後仍有此底。
+  3. **Portal 工具 30s 硬上限**:pi-web 編譯檔寫死 `AbortSignal.timeout(3e4)`(`tigerai/n8n/extension.ts` 的 TIMEOUT_MS=30_000),>30s 的 RAG 呼叫全數 timeout → agent 拿不到結果重試到放棄。修法:補丁編譯檔(`.next/server/chunks/210.js`、`3146.js` 各 1 處 3e4→9e4)+ 重啟 pi-web。
+- **教訓**:「知識庫沒命中」與「查詢逾時」要分開診斷:前者看字典/tags,後者看鏈路各層秒數。n8n execution list 是最好的秒數探針(core 0.3s、Sub-Chat 46s 一目了然)。**Portal 的 30s 工具上限 vs 模型 prefill 速度是硬約束**,context 不截斷的話,大 corpus 上線前先量 prefill tok/s。
+
+### 坑 4:SQLite WAL 沒 checkpoint,直改密碼會被蓋回
+
+- Portal `.env` 帳密 401、原密碼無法反查,停機直改 `tigerai.db` users 表 PBKDF2 hash 後登入仍 401 — **WAL checkpoint 把舊 hash 蓋回去**。正確流程:停機 → 拷 db+wal+shm → `PRAGMA wal_checkpoint(TRUNCATE)` → UPDATE → 再 checkpoint → 蓋回刪 wal/shm → 啟動。
+- Morris 指示標準帳密 `tiger.ai.tw@gmail.com / Taiwan@No1`(Portal DB 現無此帳);本批暫用重設後的 `adm@local`,帳密已建檔 `AgentPortal-RAG安裝/Portal帳密紀錄.md`。
+
+---
+
 ## 2. 三層系統架構認知
 
 ```

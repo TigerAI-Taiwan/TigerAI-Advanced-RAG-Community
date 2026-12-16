@@ -202,6 +202,13 @@
 - **修**:host 端補 `mkdir -p files/RAG/<專案>/{Step1-File2MD,Step2-MD2JSON,Step3-MD2QA,Step4-JSON2VectorDB}` + `chmod 777`(對齊既有專案 drwxrwxrwx),再 `POST /projects/start {folder_path: "<root>"}` 整鏈重跑(Step0 重切冪等)。
 - **教訓**:(a) 新專案註冊/啟動後要驗一次 root 下四個 Step 資料夾存在,不是只驗「訓練已開始」;(b) watchdog 只管「狀態卡住」,不管「下游早已失敗」— 假成功之外又一型:假進行。n8n execution 的 error 欄位在頂層是 null,真的錯誤在 `resultData.runData[節點].error`,includeData=true 才看得到。
 
+### 坑 9(2026-12-17):webhook 測 RAG 不帶 collection_name,查到第一個 live collection 的假目標
+
+- **錯**:直接打 n8n `tigerai-query-cloud` webhook 只帶 `chatInput/app_name/backend_url/sessionId`,後台 `/query/config` 找不到 app_name 對應(collection 的單一來源 = `ai_chat_apps` 表),fallback 到 `liveCollections[0]` — 抓到 `codex_attendance_ingest_20261215`(空集合),三題 smoke test 全 mode=direct。看起來像「知識庫沒資料」,實際是**查了假目標**。
+- **修**:呼叫端直接帶 `collection_name=codex_pdf_verified_20261215`(workflow 的 Fetch Backend Config URL 本來就接受 `&collection_name=`);或先在 `ai_chat_apps` 註冊 app_name→collection。
+- **另一個同場坑**:`/keywords/hierarchy?collection_name=X` 按 collection_name 過濾,keywords.csv 匯入時綁了 dedicated collection 名稱,查詢共用集合時字典完全看不到 → 匯入要以**查詢端的集合名稱**為準(共用集合就用共用名匯)。
+- **教訓**:RAG 驗收的第一步不是問問題,是**驗證查到哪個 collection、字典 scope 對不對** — 這兩個錯都無聲,且症狀與「資料沒訓練」一模一樣。
+
 ---
 
 ## 2. 三層系統架構認知

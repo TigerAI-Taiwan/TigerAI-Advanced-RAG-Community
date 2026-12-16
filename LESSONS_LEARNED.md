@@ -183,6 +183,18 @@
 - **原則:先查後訓**。同一 collection 收新文件前,先確認檔名/內容是否已入庫;確定是「新版修訂」而非「同一份」才重訓,且新版應取代舊版(舊點要清或標 deprecated),不是疊上去。
 - **教訓**:重複索引和 1b 坑 5 的孤兒索引是同型問題 — 都不會報錯、都會默默劣化檢索品質。上線前應做一次全 collection 依檔名分組計數的例行稽核(現有 `/qc/diagnose` 孤兒探針只管「檔案重切後的殘點」,不管「同檔重訓的雙份」,兩者要分開量)。
 
+### 坑 6(2026-12-17):意圖分流 Rule 3 讓 AI「查無文件也用一般知識硬答」
+
+- **錯**:RAG-Core workflow 的 `AI Agent1 Intent` 節點 Rule 3 原文「直接回答(不查 RAG,自由發揮):一般/專業問題 → 直接以你的知識自然、清楚地回答」。效果:關鍵字字典未命中 → 完全不查知識庫 → 模型用一般知識作答。實測「公務人員婚假有幾天?」直接編錯答案(說 1 個月內,正確三個月內) — **回覆規定所有答案必須有對應文件與條文,這種硬答是制度級違規**,而且不會報錯、看起來像一次正常回覆。
+- **修**(n8n REST API PUT workflow):Rule 3 改「無文件依據時:只能說不知道(嚴禁自由發揮)」 — 凡法規/金額/天數/資格/程序等應有文件依據的問題,一律輸出「知識庫查無對應文件與條文依據,依規定無法回答」;`Core Output (Direct)` 標頭同步由「AI 依一般知識作答,僅供參考」改「⛔ 查無文件依據,本系統不得回答此問題」。驗收:同題回不知道、寒暄題不受誤傷。
+- **教訓**:(a) 意圖分流節點的「自由發揮」分支是 RAG 系統最常見的幻覺入口,驗收要故意問「知識庫沒有的法規題」,不能只驗有資料的題;(b) n8n 2.44 REST API PUT workflow 的唯讀欄位黑名單:`id`/`active`/`meta` 都會 400,只送 `name, nodes, connections, settings, staticData, pinData`;節點字串內的 `\n` 存的是字面反斜線+n 兩字元,非真換行,字串替換要照字面寫。
+
+### 坑 7(2026-12-17):新版 SearXNG `search.formats` 從 dict 改清單,照舊格式寫啟動即炸
+
+- **錯**:SearXNG 容器化接入 Portal web-research 時,設定檔照舊版教學寫 `search.formats: {html: false, csv: false, json: true, rss: false}`(dict),新版(2025 年末起的 searxng/searxng:latest)預設值已是**清單**,update_settings 直接 `TypeError: list indices must be integers or slices, not str`,granian worker 起不來,健康檢查 000。
+- **修**:`search: { formats: [html, json] }` 清單寫法;`server.limiter: false`、`secret_key` 必設。容器掛進 Portal 同網路(`--network tigerai-local-rag`),Portal 以容器名 `http://tigerai-searxng:8080` 直連,不經 host 埠。
+- **教訓**:用 `use_default_settings: true` 時,自訂鍵的**型別**要跟新版預設一致;部署前先 `docker logs` 看第一眼,searxng 設定型別錯誤只在啟動瞬間炸一次,之後只剩重啟迴圈,容易誤判成映像/網路問題。
+
 ---
 
 ## 2. 三層系統架構認知

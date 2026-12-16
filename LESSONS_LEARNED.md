@@ -173,6 +173,16 @@
 - Portal `.env` 帳密 401、原密碼無法反查,停機直改 `tigerai.db` users 表 PBKDF2 hash 後登入仍 401 — **WAL checkpoint 把舊 hash 蓋回去**。正確流程:停機 → 拷 db+wal+shm → `PRAGMA wal_checkpoint(TRUNCATE)` → UPDATE → 再 checkpoint → 蓋回刪 wal/shm → 啟動。
 - Morris 指示標準帳密 `tiger.ai.tw@gmail.com / Taiwan@No1`(Portal DB 現無此帳);本批暫用重設後的 `adm@local`,帳密已建檔 `AgentPortal-RAG安裝/Portal帳密紀錄.md`。
 
+### 坑 5(Morris 指示特別記錄):同一份文件重訓會產生重複索引
+
+- **錯**:使用者重新上傳**已訓練過的 PDF**(檔名相同)時,若照新文件走 Step 0–4 再 ingest 同一 collection,同一內容會再多一份向量與索引 — 檢索時同一段原文出現兩個 chunk,答案引用重複、來源列表灌水,rerank 分數也會被同文雙點拉歪。pipeline 沒有擋這件事的閘門:**ingestion 不查重**,「檔名一樣」也不會自動擋。
+- **判斷流程**(2026-12-16 實際案例:使用者重傳 5 份差勤批 PDF,判定免重訓):
+  1. 對共用集合 scroll 全部 payload,以 `document_title`/`original_file`/`source_file` 計數(一個 payload 欄位記標題、一個記檔名,兩邊都要比);
+  2. 比對歸檔專案 `Archived_OriginalFiles/` 的原件檔名;
+  3. 有疑義才上 SHA-256(歸檔原件 vs 上傳副本)。
+- **原則:先查後訓**。同一 collection 收新文件前,先確認檔名/內容是否已入庫;確定是「新版修訂」而非「同一份」才重訓,且新版應取代舊版(舊點要清或標 deprecated),不是疊上去。
+- **教訓**:重複索引和 1b 坑 5 的孤兒索引是同型問題 — 都不會報錯、都會默默劣化檢索品質。上線前應做一次全 collection 依檔名分組計數的例行稽核(現有 `/qc/diagnose` 孤兒探針只管「檔案重切後的殘點」,不管「同檔重訓的雙份」,兩者要分開量)。
+
 ---
 
 ## 2. 三層系統架構認知

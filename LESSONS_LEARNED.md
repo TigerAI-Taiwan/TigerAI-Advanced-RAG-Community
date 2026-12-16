@@ -195,6 +195,13 @@
 - **修**:`search: { formats: [html, json] }` 清單寫法;`server.limiter: false`、`secret_key` 必設。容器掛進 Portal 同網路(`--network tigerai-local-rag`),Portal 以容器名 `http://tigerai-searxng:8080` 直連,不經 host 埠。
 - **教訓**:用 `use_default_settings: true` 時,自訂鍵的**型別**要跟新版預設一致;部署前先 `docker logs` 看第一眼,searxng 設定型別錯誤只在啟動瞬間炸一次,之後只剩重啟迴圈,容易誤判成映像/網路問題。
 
+### 坑 8(2026-12-17):專案 Step 子資料夾沒建好,Step1 全鏈空轉 30 分鐘才被 watchdog 判死
+
+- **錯**:註冊 `codex-nhi-law-20261217` / `codex-healthcheck-20261217` 兩專案時,root 只建了 `Archived_OriginalFiles` + `Step0-SplitPDF`,`Step1-File2MD`(及 Step2/3/4)資料夾不存在。Step1 的 n8n `Write MD File` 節點要寫 `/home/node/.n8n-files/RAG/<專案>/Step1-File2MD/` → `ENOENT` → execution error(啟動後 4~12 秒就死)。但**後台不看 execution 結果**,只靠 30 分鐘 watchdog(`stuck in Step 01 進行中 for 31 min (limit 30), marking as failed`),兩案各白燒 31 分鐘。
+- **抓法**:`GET /executions?workflowId=<Docling工作流>&limit=6` 看 576/577 都是 error → `GET /executions/<id>?includeData=true` 看 `resultData.runData` 各節點 error → `Write MD File` 的 ENOENT 訊息直接點名缺的資料夾。docling 日誌全程只有 health check、一個轉檔任務都沒進,也是同型線索(工作流早死,服務端永遠等不到)。
+- **修**:host 端補 `mkdir -p files/RAG/<專案>/{Step1-File2MD,Step2-MD2JSON,Step3-MD2QA,Step4-JSON2VectorDB}` + `chmod 777`(對齊既有專案 drwxrwxrwx),再 `POST /projects/start {folder_path: "<root>"}` 整鏈重跑(Step0 重切冪等)。
+- **教訓**:(a) 新專案註冊/啟動後要驗一次 root 下四個 Step 資料夾存在,不是只驗「訓練已開始」;(b) watchdog 只管「狀態卡住」,不管「下游早已失敗」— 假成功之外又一型:假進行。n8n execution 的 error 欄位在頂層是 null,真的錯誤在 `resultData.runData[節點].error`,includeData=true 才看得到。
+
 ---
 
 ## 2. 三層系統架構認知

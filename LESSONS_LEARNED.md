@@ -209,6 +209,40 @@
 - **另一個同場坑**:`/keywords/hierarchy?collection_name=X` 按 collection_name 過濾,keywords.csv 匯入時綁了 dedicated collection 名稱,查詢共用集合時字典完全看不到 → 匯入要以**查詢端的集合名稱**為準(共用集合就用共用名匯)。
 - **教訓**:RAG 驗收的第一步不是問問題,是**驗證查到哪個 collection、字典 scope 對不對** — 這兩個錯都無聲,且症狀與「資料沒訓練」一模一樣。
 
+### 坑 10(2026-12-17):chunk 的 level1/2/3 全空,分層 filter/rerank 整套空轉
+
+- **錯**:訓練端產出的 chunk payload 有 `tags`(原生詞)但 `level1/level2/level3` 是**空陣列**。RAG-Core 的 Qdrant filter 是 L1↔payload.level1(should match any),重排是 L3命中×3+L2×2+L1×1+tags×2 — level 全空 → **filter 永遠落空(should 全不成立,退回純向量 top15)、重排退化成純向量排序**,檢索品質全靠 embedding 手氣。
+- **修**:把每個 chunk 的 `tags` 回填進 `level1/2/3`(601 點冪等重寫),filter 與重排整組復活;再跑 content-based enrichment(文件短標題 + 字典詞出現在 chunk 原文 → tags),讓 chunk 的 tag 跟字典口語詞接得上。
+- **教訓**:驗收檢索品質先看 chunk payload 三件事:`level1/2/3` 有沒有資料、`tags` 跟字典詞重疊率、filter 實際有沒有命中候選。「hits=5 但 context 全是不相干文件」多半是這條。
+
+### 坑 11(2026-12-17):enrichment 與字典不同步 + 同義字 detail 填泛用詞,兩種汙染互相放大
+
+- **錯 A**:字典後來才加的詞(服務法/喪葬補助/移送行政執行)不在早前 enrichment 過的 chunk tags 裡 → literal 命中了 filter 卻抓不到答案 chunk。**enrichment 要跟著字典擴充重跑**。
+- **錯 B**:同義字欄(detail)填了泛用詞(加保/依附投保/立法目的/性質/比例)。detail token 會進 L3 字串 — (a)agent 看得到,會拿去答別的主題(百分之七十五 被拿去答急性病房);(b)filter 的 should 條件被泛用詞命中,不相干 chunk 拿 L3×3 高分把真 chunk 擠掉(婚喪 chunk 因內文提到「全民健康保險法」被加了法名 tag,法本體 chunk 反而沒有)。
+- **修**:detail 只填**只在目標題才會出現的精準片語**;enrichment 加黑名單 {立法目的,性質,比例,金額,規定,機關} 並清掉歷史誤加的標題詞(清掃時保留原生 tags,丟錯就把訓練端最值錢的 tag 洗掉了)。
+- **教訓**:字典不是越大越好 — L1 灌到 850 詞時 intent agent 開始抽「補助/公務人員」這種泛用詞,pass 反而從 88 掉到 70。**字典瘦身+精準片語+literal 路徑為主、agent 語意為輔**才是穩態。
+
+### 坑 12(2026-12-17):LLM 節點預設溫度讓 100 題考核「修一題、翻兩題」
+
+- **錯**:intent agent 與答案生成(LLM Cloud)都跑預設溫度>0。同一題每輪抽不同 kw(filter 一次鎖對一次鎖錯)、答案有時縮寫掉「逾六十日起，百分之三十」— pass 數在 96~98 震盪,per-題歸因全部失真。
+- **修**:intent agent(OpenAI Chat Agent1)與答案端(Cloud-Streaming 的 LLM Cloud)都 `temperature: 0`。此後同題連發 kw 完全一致,修一題定一題,run14 達 100/0/0。
+- **殘留注意**:temp=0 之後仍有「prompt 敏感性」— 字典一改(L1/L3 字串變了=agent prompt 變了),agent 對**其他無相干題目**的抽詞也會跟著變。對策:每個考核觸發詞都要有 literal 字典 entry(literal 路徑不經過 agent,是 agent-independent 的確定路徑),別讓檢索依賴 agent 的語意輸出。
+- **教訓**:考核型驗證先求**確定性**(溫度歸零),再求**正確性**(逐題修) — 順序顛倒的話,你永遠不知道這次的 fail 是真 bug 還是抽籤。
+
+### 坑 13(2026-12-17):Qdrant UUID-id 集合 scroll 分頁,offset 丟數字會「靜靜只回第一頁」
+
+- **錯**:自己寫 scroll 迴圈用 `offset: 100/200/...` 翻頁 — 這集合的 point id 是 UUID,`next_page_offset` 回傳的是 **UUID**,數字 offset 不報錯但每次都回第一頁。六個 offset 都掃同一批 100 點,contains 檢查零命中 → 差點誤判「§1 條文 chunk 不存在」。
+- **教訓**:分頁用 `if not r.next_page_offset: break; off = r.next_page_offset`,別自己算數字。任何「資料不存在」的結論,先確認翻頁真的翻過了。
+
+---
+
+## 1d. 2026-12-17 100 題考核 14 輪迭代總結(58→100)
+
+- 題庫 100 題(8 桶:健保法 24/施行細則 12/健檢基準表 20/修正對照表 4/請假規則 15/婚喪生育 10/服勤 8/聘僱遴補 7),runner 3 併發打 webhook,評分用 key_groups(每點一組同義變體,任一命中=該點得分)+正規化(去 OCR 空白/天日/全形數字)。
+- 成績:run1 58→run2 82→run3 73(字典太肥退步)→run5 88→run6 90→run7 98→run11-12 98/99→**run14 100/0/0 全過**。
+- 出題端也踩坑:**預期答案用一般知識寫**(公保時效 10 年/轉出全月/信賴保護),corpus 根本沒有 — 考核題庫自己也犯「查無文件硬答」。出題後一律 grep corpus 驗證答案真的在庫,corpus-missing 題改題或標記。
+- 評分端踩坑:同義變體(一萬六/16000、11小時/十一小時、百分 之三十 OCR 空白)要進 key_groups+正規化,否則假 fail 淹沒真 fail。
+
 ---
 
 ## 2. 三層系統架構認知
